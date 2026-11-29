@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Optional, Protocol
@@ -25,7 +26,11 @@ from curl_cffi.requests.exceptions import RequestException, Timeout
 from app.config import settings
 from app.monitor import home_fetch, page_tunnel
 from app.monitor.health import IG_PROFILE, IG_REEL, fetch_health
-from app.monitor.public_page import PARTIAL_FIELDS, parse_public_profile
+from app.monitor.public_page import (
+    PARTIAL_FIELDS,
+    is_unavailable_page,
+    parse_public_profile,
+)
 from app.utils.logger import logger
 
 INSTAGRAM_HOST = "www.instagram.com"
@@ -40,6 +45,11 @@ MOBILE_USER_INFO_PATH = "/api/v1/users/{user_id}/info/"
 PROFILE_PAGE_HOST = INSTAGRAM_HOST
 FORCED_IG_APP_ID = "936619743392459"
 CHROME_IMPERSONATE = "chrome120"
+# The header the Cloudflare Worker checks against its WATCHER_KEY secret, and
+# the error it answers (HTTP 403) when the key is missing or wrong. Both are
+# matched by the Worker's source (ig-proxy-worker/src/index.js).
+WORKER_KEY_HEADER = "X-Watcher-Key"
+WORKER_KEY_REFUSED = "bad watcher key"
 # Android Instagram UA — used for the mobile API endpoint to retrieve hd_profile_pic_url_info
 _ANDROID_UA = (
     "Instagram 275.0.0.27.98 Android (33/13; 420dpi; 1080x2400; "
@@ -87,6 +97,10 @@ class ProfileFetchResult:
     # hand and had not delivered it yet — late, not refused. A sweep's retry
     # round will find that page waiting; settling for less now loses it.
     page_pending: bool = False
+    # Set when this username DID answer, but as another Instagram account:
+    # the numeric id it carries, which is not the monitored account's. The
+    # reading is then nobody's to store here (see MonitorService._do_check).
+    foreign_id: Optional[str] = None
 
     @property
     def success(self) -> bool:
@@ -97,9 +111,17 @@ class ProfileFetchResult:
         return self.source != "api"
 
 
+# The two routes that take a numeric id, as IdProbe.routes names them.
+ROUTE_REEL = "reel"            # graphql reel query (query_id=9957820854288654)
+ROUTE_USER_INFO = "user_info"  # users/<id>/info/
+# An Instagram handle: its alphabet, up to 30 characters. A username taken
+# from a payload is stored on the account row, so it is held to this first.
+_HANDLE_RE = re.compile(r"[a-z0-9._]{1,30}")
+
+
 @dataclass
 class IdProbe:
-    """What Instagram's NUMERIC-ID route said about one account.
+    """What Instagram's NUMERIC-ID routes said about one account.
 
     The id is the key that survives a rename, and — measured 2026-09-05 — the
     route Instagram still answers anonymously: web_profile_info (by username)
@@ -107,11 +129,20 @@ class IdProbe:
     included, while the graphql reel query by id keeps answering through the
     Worker. So this is the sweep's first question per account.
 
-    `status` is the HTTP answer: 200 = answered (username, avatar URL and
-    reel data filled in), 404 = the id no longer resolves (the account was
-    deactivated or deleted — a rename keeps the id), 401/403 = blocked,
-    0 = no HTTP answer at all. It knows nothing about counts, bio or the
-    privacy flag; callers must not invent those.
+    Since 2026-11-04 the reel query is login-walled too ("require_login",
+    "igweb_rollout"), for every id and from every network measured — which
+    left the bot with no way from a stored id to the current username. It
+    had been the ONLY id route asked: `users/<id>/info/` was consulted only
+    to fill in a reel answer that had already arrived. That route is now a
+    second, independent one (`probe_by_id(user_info=True)`), so a rename is
+    found the moment EITHER answers.
+
+    `status` is the HTTP answer: 200 = answered (username and avatar URL
+    filled in; reel data too when the reel query was the route), 404 = the id
+    no longer resolves (the account was deactivated or deleted — a rename
+    keeps the id; only the reel query's 404 is taken as that), 401/403 =
+    blocked, 0 = no HTTP answer at all. It knows nothing about counts, bio or
+    the privacy flag; callers must not invent those.
     """
 
     user_id: str
@@ -119,12 +150,17 @@ class IdProbe:
     username: Optional[str] = None
     profile_pic_url: Optional[str] = None
     # {"has_public_story", "is_live", "highlights"} — the shape the story
-    # phase consumes, so one probe serves the whole check.
+    # phase consumes, so one probe serves the whole check. None when the
+    # user-info route answered: it knows the handle and the avatar only.
     reel_data: Optional[dict[str, Any]] = None
-    # Which route answered: "cache", "worker", "direct", "home" (the phone);
-    # "worker-shut" when a sweep did not ask the Worker because it has been
-    # refusing (the status is then the refusal it last gave).
+    # Which route answered: "cache", "worker", "direct", "home" (the phone),
+    # "user-info"; "worker-shut" when a sweep did not ask the Worker because
+    # it has been refusing (the status is then the refusal it last gave).
     via: str = ""
+    # What each id route said on this probe, by ROUTE_* name. A route that is
+    # missing was not asked. Kept apart from `status` so a failure can name
+    # every route that was tried instead of "the id lookup was blocked".
+    routes: dict[str, int] = field(default_factory=dict)
 
     @property
     def answered(self) -> bool:
@@ -137,6 +173,28 @@ class IdProbe:
     @property
     def blocked(self) -> bool:
         return self.status in (401, 403)
+
+    def joined(self, later: "IdProbe") -> "IdProbe":
+        """This probe and one made after it in the same check, as one.
+
+        An answer (or a 404) from either is the result. With neither, the
+        first refusal stands as the status and both sets of routes are kept,
+        so the check reports everything that was asked."""
+        if later.answered or later.gone:
+            best, status = later, later.status
+        elif self.answered or self.gone:
+            best, status = self, self.status
+        else:
+            best, status = later, self.status or later.status
+        return IdProbe(
+            user_id=best.user_id,
+            status=status,
+            username=best.username,
+            profile_pic_url=best.profile_pic_url,
+            reel_data=best.reel_data,
+            via=best.via,
+            routes={**self.routes, **later.routes},
+        )
 
 
 def _build_headers() -> dict[str, str]:
@@ -331,6 +389,11 @@ class InstagramClient:
         # through the tunnel (so it is refusing the IP, not losing the path).
         self._direct_page_epoch = page_tunnel.tunnel.epoch
         self._direct_page_tunnel_answered = False
+        # The usernames whose page came back as Instagram's "isn't available"
+        # page since a page last carried a profile, and whether that run has
+        # grown too long to be about those accounts. See _unavailable_page.
+        self._unavailable_run: set[str] = set()
+        self._unavailable_distrusted = False
         # The Worker's reel route. Refused per colo, and each refusal is ~9 s
         # of upstream retries; after a few in a row the phone is asked first
         # for a while, the Worker only when the phone has no answer — and a
@@ -338,6 +401,16 @@ class InstagramClient:
         self._worker_reel_failures = 0
         self._worker_reel_blocked_until = 0.0
         self._worker_reel_last_status = 0
+        # The user-info route (users/<id>/info/), booked the same way and for
+        # the same reason: refused through the Worker it costs ~9 s a call
+        # (measured 2026-11-11), so a sweep knocks once per cooldown and takes
+        # the last refusal as the answer in between.
+        self._user_info_failures = 0
+        self._user_info_blocked_until = 0.0
+        self._user_info_last_status = 0
+        # Whether the Worker's refusal of this bot's key has been logged since
+        # it last answered. See _note_worker_reply.
+        self._worker_key_warned = False
         if session is not None:
             self._session: _SessionLike = session
             self._own_session = False
@@ -355,6 +428,58 @@ class InstagramClient:
     async def close(self) -> None:
         if self._own_session:
             await self._session.close()
+
+    @staticmethod
+    def _worker_headers() -> dict[str, str]:
+        """The key header for a request to the Cloudflare Worker, or nothing
+        when IG_PROXY_KEY is unset. Only Worker requests are given it: the
+        key is this bot's credential with its own proxy, and Instagram never
+        sees it."""
+        key = settings.ig_proxy_key
+        return {WORKER_KEY_HEADER: key} if key else {}
+
+    async def _worker_get(self, params: dict[str, str]) -> Any:
+        """One GET to the Cloudflare Worker with `params`, carrying the key."""
+        headers = self._worker_headers()
+        if headers:
+            response = await self._session.get(
+                settings.ig_proxy_url, params=params, headers=headers
+            )
+        else:
+            response = await self._session.get(settings.ig_proxy_url, params=params)
+        self._note_worker_reply(response)
+        return response
+
+    def _note_worker_reply(self, response: Any) -> None:
+        """Say plainly when the Worker refused this bot's key.
+
+        The refusal is an HTTP 403, which every caller books as Instagram
+        blocking the request — true to its effect (no answer), but the cause
+        would otherwise be invisible: every Worker route reading as blocked,
+        with nothing anywhere saying that the key is wrong. Logged once, and
+        again only after the Worker has answered in between. The key itself
+        is never logged."""
+        status = getattr(response, "status_code", 0)
+        if status == 200:
+            self._worker_key_warned = False
+            return
+        if status != 403 or self._worker_key_warned:
+            return
+        try:
+            body = response.json()
+        except Exception:
+            return
+        if not isinstance(body, dict) or body.get("error") != WORKER_KEY_REFUSED:
+            return
+        self._worker_key_warned = True
+        logger.warning(
+            "The Cloudflare Worker refused this bot's key (HTTP 403 \"{}\") — {}. "
+            "Until that is fixed every Worker route reads as blocked",
+            WORKER_KEY_REFUSED,
+            "IG_PROXY_KEY must equal the Worker's WATCHER_KEY secret"
+            if settings.ig_proxy_key
+            else "the Worker requires a key and IG_PROXY_KEY is not set here",
+        )
 
     async def __aenter__(self) -> "InstagramClient":
         return self
@@ -407,14 +532,34 @@ class InstagramClient:
         did not carry one. The Worker route is tried first when allowed, then
         the direct request.
         """
+        _status, user = await self._user_info_lookup(user_id, allow_proxy=allow_proxy)
+        return user
+
+    async def _user_info_lookup(
+        self, user_id: str, *, allow_proxy: bool = True
+    ) -> tuple[int, Optional[dict[str, Any]]]:
+        """One `users/<id>/info/` lookup: (status, user object or None).
+
+        `status` is what Instagram said — 200 with the object, 401/403 when it
+        refuses (403 "something went wrong" to an anonymous caller and 401
+        through the Worker, both measured 2026-11-11), 0 when nothing produced
+        an HTTP answer. The Worker route is tried first when allowed, then the
+        direct request; a refusal seen on either beats a 0.
+
+        The id goes into the URL path, so anything that is not a plain number
+        is not asked about at all.
+        """
+        user_id = str(user_id or "").strip()
+        if not (user_id.isascii() and user_id.isdigit()):
+            return 0, None
+        status = 0
         if allow_proxy and settings.ig_proxy_url:
             try:
-                response = await self._session.get(
-                    settings.ig_proxy_url, params={"hd_user_id": str(user_id)}
-                )
+                response = await self._worker_get({"hd_user_id": user_id})
                 if response.status_code == 200:
                     user = response.json().get("user")
-                    return user if isinstance(user, dict) else None
+                    return 200, user if isinstance(user, dict) else None
+                status = int(response.status_code or 0)
                 logger.debug(
                     "Proxy mobile user-info HTTP {} for user_id={}",
                     response.status_code, user_id,
@@ -426,7 +571,7 @@ class InstagramClient:
                     "Proxy mobile user-info failed for user_id={}: {}", user_id, exc
                 )
 
-        url = f"https://{MOBILE_HOST}/api/v1/users/{user_id}/info/"
+        url = f"https://{MOBILE_HOST}{MOBILE_USER_INFO_PATH.format(user_id=user_id)}"
         headers: dict[str, str] = {
             "User-Agent": _ANDROID_UA,
             "x-ig-app-id": FORCED_IG_APP_ID,
@@ -438,14 +583,40 @@ class InstagramClient:
             response = await self._session.get(url, headers=headers)
             if response.status_code == 200:
                 user = response.json().get("user")
-                return user if isinstance(user, dict) else None
+                return 200, user if isinstance(user, dict) else None
             logger.debug(
                 "Mobile API returned HTTP {} for user_id={}",
                 response.status_code, user_id,
             )
+            status = int(response.status_code or 0) or status
         except Exception as exc:
             logger.debug("Mobile user-info failed for user_id={}: {}", user_id, exc)
-        return None
+        return status, None
+
+    @staticmethod
+    def _user_info_username(user: dict[str, Any], user_id: str) -> Optional[str]:
+        """The handle a user-info answer gives for `user_id`, or None.
+
+        None when the object names another account. A rename is written to
+        the account row on the strength of this answer, so it has to be about
+        the id that was asked: an answer whose own `pk` says otherwise (a
+        cached or misrouted reply) is not one.
+        """
+        for key in ("pk", "pk_id"):
+            value = user.get(key)
+            if value is not None and str(value).strip() not in ("", str(user_id)):
+                logger.warning(
+                    "A user-info answer for id {} is about id {} — not used",
+                    user_id, value,
+                )
+                return None
+        raw = user.get("username")
+        if not isinstance(raw, str):
+            return None
+        handle = raw.strip().lstrip("@").lower()
+        if not _HANDLE_RE.fullmatch(handle) or not handle.strip("."):
+            return None
+        return handle
 
     # This host's page door: refusals in a row before it is skipped, for how
     # long, and the most one attempt may take (redirect to the login page
@@ -457,11 +628,21 @@ class InstagramClient:
     _DIRECT_PAGE_HANDOVER_FAILURES = 2
     _DIRECT_PAGE_COOLDOWN = 1800.0
     _DIRECT_PAGE_TIMEOUT = 12.0
+    # How many different usernames in a row may come back as Instagram's
+    # "isn't available" page, with no page carrying a profile between them,
+    # and still be taken at its word. See _unavailable_page.
+    _UNAVAILABLE_TRUSTED = 3
     # The Worker's reel route: refusals in a row before the phone is asked
     # first, and for how long. The wait for a live phone answer.
     _WORKER_REEL_BREAKER_FAILURES = 3
     _WORKER_REEL_COOLDOWN = 600.0
     _HOME_REEL_TIMEOUT = 15.0
+    # The user-info route (the second way from an id to a username): the
+    # same count and cooldown, for the same ~9 s a refusal through the Worker
+    # costs. Booked on its own — it is another endpoint behind another gate,
+    # and either may open while the other stays shut.
+    _USER_INFO_BREAKER_FAILURES = 3
+    _USER_INFO_COOLDOWN = 600.0
 
     # How long to skip the reel query after a hard block (401/403) before probing
     # again. Keeps card opens and sweeps fast where the graphql endpoint is
@@ -505,6 +686,8 @@ class InstagramClient:
         cached_ok: bool = False,
         ask_phone: bool = True,
         knock_refusing: bool = True,
+        reel: bool = True,
+        user_info: bool = False,
     ) -> IdProbe:
         """Ask Instagram about a NUMERIC id and report exactly what it said.
 
@@ -531,14 +714,44 @@ class InstagramClient:
         upstream retries on every failing account of every sweep. One knock
         per cooldown still notices the route opening again; a manual check
         (someone is waiting, and this is the only rename route) always knocks.
+
+        `user_info=True` goes on to the second id route, `users/<id>/info/`,
+        when the reel query gave no answer. It knows the handle and the
+        avatar and nothing else, which is exactly what finding a rename
+        takes. Until 2026-11-11 it was asked only to fill in a reel answer
+        that had already come, so when the reel query was login-walled
+        (2026-11-04) nothing was left that could turn an id into a username.
+        The same `knock_refusing` rule applies to it. `reel=False` asks that
+        second route alone: for a check whose reel question was refused a
+        moment ago, where asking it again is ~9 s for the same refusal.
         """
-        probe = IdProbe(user_id=str(user_id or ""))
+        probe = IdProbe(user_id=str(user_id or "").strip())
         if not probe.user_id:
             return probe
         cached = self._cached_reel(probe.user_id)
         if cached is not None:
             return await self._fill_probe(probe, 200, cached, via="cache")
+        if reel:
+            probe = await self._probe_reel(
+                probe, cached_ok=cached_ok, ask_phone=ask_phone,
+                knock_refusing=knock_refusing,
+            )
+            if probe.answered or probe.gone or probe.via == "cache-miss":
+                return probe
+        if user_info:
+            await self._probe_user_info(probe, knock_refusing=knock_refusing)
+        return probe
 
+    async def _probe_reel(
+        self,
+        probe: IdProbe,
+        *,
+        cached_ok: bool,
+        ask_phone: bool,
+        knock_refusing: bool,
+    ) -> IdProbe:
+        """The reel query's part of `probe_by_id`: the phone's prefetched
+        answer, the Worker, the phone live. See there for the order."""
         phone = bool(settings.home_fetch_token and home_fetch.broker.connected)
         if cached_ok and settings.home_fetch_token:
             home = home_fetch.broker.cached_reel(probe.user_id)
@@ -563,6 +776,7 @@ class InstagramClient:
         if worker_refusing and not phone and not knock_refusing:
             probe.status = self._worker_reel_last_status
             probe.via = "worker-shut"
+            probe.routes[ROUTE_REEL] = probe.status
             return probe
         order = ["home", "worker"] if (phone and worker_refusing) else ["worker", "home"]
         status, parsed = 0, None
@@ -582,7 +796,89 @@ class InstagramClient:
                         return await self._fill_probe(probe, h_status, h_parsed, via="home")
                     status = status or h_status
         probe.status = status
+        probe.routes[ROUTE_REEL] = status
         return probe
+
+    async def _probe_user_info(
+        self, probe: IdProbe, *, knock_refusing: bool = True
+    ) -> IdProbe:
+        """Ask `users/<id>/info/` for the handle behind the probe's id.
+
+        An answer fills in the username and the avatar and makes the probe
+        an answered one (`via="user-info"`, no reel data: this route does not
+        know a story from none). Anything else leaves the probe as the reel
+        query left it — never as a 404. That status means "the id is gone",
+        and a route that refuses anonymous callers is in no position to say
+        so: only the reel query's own 404 is taken as that.
+
+        While the route is known to be refusing, a caller that does not
+        `knock_refusing` (a sweep) is handed its last refusal instead of
+        spending another ~9 s on it; one knock per cooldown notices it open.
+        """
+        if ROUTE_USER_INFO in probe.routes:
+            return probe  # already asked on this probe, to fill in a reel answer
+        if time.monotonic() < self._user_info_blocked_until and not knock_refusing:
+            status = self._user_info_last_status
+            probe.routes[ROUTE_USER_INFO] = status
+            if not probe.status and status in (401, 403):
+                probe.status = status
+            return probe
+        status, username, pic = await self._ask_user_info(probe)
+        if username:
+            probe.status = 200
+            probe.via = "user-info"
+            probe.username = username
+            probe.profile_pic_url = pic
+            logger.info(
+                "Instagram ID {} resolves to @{} on the user-info route (the "
+                "reel query {})", probe.user_id, username,
+                f"answered HTTP {probe.routes[ROUTE_REEL]}"
+                if probe.routes.get(ROUTE_REEL) else "gave no answer",
+            )
+        elif not probe.status and status in (401, 403):
+            probe.status = status
+        return probe
+
+    async def _ask_user_info(
+        self, probe: IdProbe
+    ) -> tuple[int, Optional[str], Optional[str]]:
+        """One user-info lookup for `probe`: (status, username, avatar URL),
+        booked on the probe and on the route's breaker. A 200 that names no
+        account for this id is no answer (status 0, nothing taken from it).
+
+        With a session cookie configured the direct request is the one that
+        can answer, and the Worker must never see the cookie: skip that hop.
+        """
+        status, user = await self._user_info_lookup(
+            probe.user_id, allow_proxy=not settings.ig_session_cookie
+        )
+        username = self._user_info_username(user, probe.user_id) if user else None
+        pic = user.get("profile_pic_url") if (user and username) else None
+        if status == 200 and not username:
+            status = 0
+        probe.routes[ROUTE_USER_INFO] = status
+        self._note_user_info(status)
+        return status, username, pic if isinstance(pic, str) and pic else None
+
+    def _note_user_info(self, status: int) -> None:
+        if status == 200:
+            self._user_info_failures = 0
+            self._user_info_blocked_until = 0.0
+            return
+        self._user_info_failures += 1
+        self._user_info_last_status = status
+        if (
+            self._user_info_failures >= self._USER_INFO_BREAKER_FAILURES
+            and time.monotonic() >= self._user_info_blocked_until
+        ):
+            self._user_info_blocked_until = time.monotonic() + self._USER_INFO_COOLDOWN
+            logger.info(
+                "The user-info route (users/<id>/info) was refused {} times in "
+                "a row (last HTTP {}) — a sweep skips it for the next {:.0f} "
+                "min; a manual check still asks",
+                self._user_info_failures, status or "no answer",
+                self._USER_INFO_COOLDOWN / 60,
+            )
 
     def _note_worker_reel(self, status: int) -> None:
         if status in (200, 404):
@@ -625,6 +921,7 @@ class InstagramClient:
     ) -> IdProbe:
         probe.status = status
         probe.via = via
+        probe.routes[ROUTE_REEL] = status
         if parsed is None:
             return probe
         if via in ("home",) and self._cached_reel(probe.user_id) is None:
@@ -643,14 +940,9 @@ class InstagramClient:
         if not probe.profile_pic_url or not probe.username:
             # The reel payload normally carries both; when it does not, the
             # mobile user-info route (same numeric key) usually does.
-            info = await self._mobile_user_info(probe.user_id)
-            if info:
-                probe.profile_pic_url = (
-                    probe.profile_pic_url or info.get("profile_pic_url") or None
-                )
-                raw_name = info.get("username")
-                if not probe.username and isinstance(raw_name, str) and raw_name.strip():
-                    probe.username = raw_name.strip().lstrip("@").lower()
+            _status, name, pic = await self._ask_user_info(probe)
+            probe.profile_pic_url = probe.profile_pic_url or pic
+            probe.username = probe.username or name
         return probe
 
     def reel_in_hand(self, user_id: str) -> Optional[dict[str, Any]]:
@@ -738,9 +1030,7 @@ class InstagramClient:
         and a direct attempt is still worth making.
         """
         try:
-            response = await self._session.get(
-                settings.ig_proxy_url, params={"user_id": user_id}
-            )
+            response = await self._worker_get({"user_id": user_id})
         except Exception as exc:
             logger.debug("Proxy reel query failed for id={}: {}", user_id, exc)
             return 0, None
@@ -825,11 +1115,20 @@ class InstagramClient:
         return 0, None
 
     async def fetch_username_by_id(self, user_id: str) -> Optional[str]:
-        """Resolve the current username for a stable Instagram numeric user ID."""
+        """Resolve the current username for a stable Instagram numeric user ID.
+
+        The reel query first, as ever; when it gives no username, the
+        user-info route (`/add <numeric id>` has someone waiting, so it always
+        knocks). None when neither route names the account.
+        """
         parsed = await self.fetch_reel_user(user_id)
-        if parsed is None:
+        if parsed is not None and parsed.get("username"):
+            return parsed.get("username")
+        probe = IdProbe(user_id=str(user_id or "").strip())
+        if not probe.user_id:
             return None
-        return parsed.get("username")
+        await self._probe_user_info(probe)
+        return probe.username if probe.answered else None
 
     async def fetch_profile(
         self,
@@ -868,7 +1167,7 @@ class InstagramClient:
         if settings.ig_proxy_url:
             fetch_url = settings.ig_proxy_url
             fetch_params: dict[str, str] = {"username": username}
-            fetch_headers: dict[str, str] = {}
+            fetch_headers: dict[str, str] = self._worker_headers()
         else:
             fetch_url = PROFILE_URL
             fetch_params = {"username": username}
@@ -889,6 +1188,8 @@ class InstagramClient:
                     params=fetch_params,
                     headers=fetch_headers,
                 )
+                if settings.ig_proxy_url:
+                    self._note_worker_reply(response)
                 last_status = response.status_code
 
                 if response.status_code == 200:
@@ -1103,9 +1404,12 @@ class InstagramClient:
         parsed = outcome.get("parsed")
         if parsed is None:
             if outcome.get("status") == 404:
-                # The page itself says the username does not exist. That is a
-                # real answer (the login wall and the rate limit come back as
-                # 200 shells or 429s, never 404), so hand it up as one and let
+                # The page itself says the username does not exist: with a
+                # 404, or — what Instagram sends a logged-out visitor now —
+                # its "isn't available" page under a 200, which
+                # _unavailable_page hands on as this status. That is a real
+                # answer (the login wall is a redirect and the rate limit a
+                # 429, neither of them this), so hand it up as one and let
                 # the check weigh it against the numeric-id route.
                 fetch_health.record_status(IG_PROFILE, 404)
                 return ProfileFetchResult(
@@ -1325,6 +1629,68 @@ class InstagramClient:
                 ", or until the page tunnel's next config is up" if moving else "",
             )
 
+    def _profile_page_read(self) -> None:
+        """A page carried a profile: whatever run of "isn't available" pages
+        came before it is over."""
+        self._unavailable_run.clear()
+        self._unavailable_distrusted = False
+
+    def _unavailable_page(self, username: str, result: dict[str, Any], how: str) -> None:
+        """Book a page that is Instagram's own "isn't available" page (see
+        public_page.is_unavailable_page), served with HTTP 200.
+
+        For one username it is the answer the page's 404 used to be: no
+        profile under that name — renamed, deactivated or deleted. The
+        outcome is handed on as a 404, so it is not a refusal of this host
+        (no strike against the page door or the tunnel's exit), and the check
+        reports the account as not found instead of as blocked. Until
+        2026-11-10 it read as "no profile payload — login wall or markup
+        change": a target that was gone failed every sweep as a block, with
+        no word about why, and each try counted against the door.
+
+        For one username after another it is no answer at all. Instagram's
+        username API began answering 404 for every username on 2026-11-04,
+        and six live accounts were reported missing. So the run is counted:
+        past _UNAVAILABLE_TRUSTED different usernames with no profile read
+        between them, the page is booked as the refusal it then is, for every
+        username, until a page carries a profile again.
+        """
+        self._unavailable_run.add(username.lower())
+        if (
+            len(self._unavailable_run) > self._UNAVAILABLE_TRUSTED
+            and not self._unavailable_distrusted
+        ):
+            self._unavailable_distrusted = True
+            logger.warning(
+                "Instagram served its “isn't available” page for {} different "
+                "usernames in a row ({}) with no profile between them — that "
+                "is its answer for every profile now, not a verdict on these "
+                "accounts; read as a refusal until a page carries a profile",
+                len(self._unavailable_run),
+                ", ".join(f"@{name}" for name in sorted(self._unavailable_run)),
+            )
+        if self._unavailable_distrusted:
+            result["error"] = (
+                "Instagram's “isn't available” page, as for every other "
+                "profile asked — not a verdict"
+            )
+            logger.info(
+                "Public page for @{}: Instagram's “isn't available” page {} "
+                "({} bytes), as for {} other username(s) in a row — not a "
+                "verdict", username, how, result.get("bytes", 0),
+                len(self._unavailable_run) - 1,
+            )
+            return
+        result["status"] = 404
+        result["error"] = (
+            "Instagram's “isn't available” page — no profile under this username"
+        )
+        logger.info(
+            "Public page for @{}: Instagram served its “isn't available” page "
+            "{} ({} bytes) — no profile under that username: renamed, "
+            "deactivated or deleted", username, how, result.get("bytes", 0),
+        )
+
     @staticmethod
     def _page_route_unanswered(route: str, reason: str) -> None:
         """A page request that got no answer at all, through the page tunnel,
@@ -1393,7 +1759,9 @@ class InstagramClient:
         parsed = await asyncio.to_thread(parse_public_profile, body, username)
         result["parsed"] = parsed
         final_url = str(getattr(response, "url", "") or "")
-        if parsed is None and "/accounts/login" in final_url:
+        if parsed is not None:
+            self._profile_page_read()
+        elif "/accounts/login" in final_url:
             # Instagram sent this host to its login page instead of the
             # profile — the refusal it gives an IP it does not trust (measured
             # 2026-10-18: Render's ~416 KB "page" was the 417 KB login page).
@@ -1404,6 +1772,8 @@ class InstagramClient:
                 "page ({} bytes) — the page door is shut to that IP",
                 username, route, len(body),
             )
+        elif is_unavailable_page(body):
+            self._unavailable_page(username, result, f"via {route}")
         elif parsed is None:
             result["error"] = "no profile payload in the page"
             logger.info(
@@ -1468,6 +1838,11 @@ class InstagramClient:
             return result
         parsed = await asyncio.to_thread(parse_public_profile, page.body, username)
         result["parsed"] = parsed
+        if parsed is not None:
+            self._profile_page_read()
+        elif is_unavailable_page(page.body):
+            self._unavailable_page(username, result, "to the home fetcher")
+            return result
         if parsed is None and _is_grid_block_only(page.body):
             # A home_fetcher.py from before 2026-10-18 extracts the FIRST of
             # the page's two payload blocks, and for some accounts that is

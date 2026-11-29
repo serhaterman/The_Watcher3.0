@@ -53,6 +53,13 @@ class Settings(BaseSettings):
     # When unset, requests go out unauthenticated.
     ig_session_cookie: Optional[str] = Field(default=None, alias="IG_SESSION_COOKIE")
     ig_proxy_url: Optional[str] = Field(default=None, alias="IG_PROXY_URL")
+    # The shared secret the Cloudflare Worker checks (its WATCHER_KEY secret),
+    # sent as the X-Watcher-Key header on Worker requests only — never to
+    # Instagram. The Worker's URL is public in this repository, and without a
+    # key anyone can use it as their own Instagram proxy, spending its free
+    # quota under the same request fingerprint this bot uses. Empty = no header
+    # (a Worker without WATCHER_KEY set accepts that, as before).
+    ig_proxy_key: Optional[str] = Field(default=None, alias="IG_PROXY_KEY")
     # The home fetcher (tools/home_fetcher): a phone or PC on a connection
     # Instagram trusts polls this bot for profile pages to fetch and posts them
     # back — no tunnel, no inbound port. This is the shared secret it presents;
@@ -203,6 +210,17 @@ class Settings(BaseSettings):
     # re-listed at most this often. 0 re-lists every reel on every sweep (the
     # old behavior) at roughly 12× the traffic.
     highlight_scan_interval: int = Field(default=21600, alias="HIGHLIGHT_SCAN_INTERVAL")
+    # The oldest copy of a highlight storynavigation may serve (seconds). It
+    # fetches a highlight from Instagram once and serves that copy for a day
+    # or more, so nearly every answer is a stored one. 0 (the default) takes
+    # any copy and says how old it is wherever its media is handed to a
+    # person ("storynavigation's copy from ~6 h ago"). A number refuses a copy
+    # older than that, and one whose age nothing establishes — the reason is
+    # then the answer. 900 is the rule of 2026-11-05, under which a highlight
+    # could be downloaded only in the minutes after storynavigation's own
+    # daily fetch: 3 of 24 sweep listings and neither of two downloads by
+    # hand over the three days that followed.
+    highlight_copy_max_age: int = Field(default=0, alias="HIGHLIGHT_COPY_MAX_AGE")
 
     # Per-sweep story/live status line ("HAS STORY" / "NO STORY" / "LIVE NOW").
     # ON by default: every check says where each public account stands, so
@@ -292,6 +310,15 @@ class Settings(BaseSettings):
     @classmethod
     def normalize_database_url(cls, v: str) -> str:
         return normalize_db_url(v)
+
+    @field_validator("ig_proxy_key")
+    @classmethod
+    def strip_proxy_key(cls, v: Optional[str]) -> Optional[str]:
+        # A key pasted with a trailing newline or space would never match the
+        # Worker's, and the failure reads like Instagram blocking every call.
+        if v is None:
+            return None
+        return v.strip() or None
 
     @field_validator("telegram_webhook_secret")
     @classmethod

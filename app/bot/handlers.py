@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import io
+import json
 import re
 import tempfile
 from collections import OrderedDict
@@ -26,6 +27,7 @@ from telegram.ext import (
 )
 
 from app.bot import keyboards
+from app.bot.notifications import describe_routes
 from app.config import settings
 from app.database import crud
 from app.database.session import get_session
@@ -703,6 +705,107 @@ async def _fill_story_line(
     spawn(_fill(), name=f"card-story:{username}")
 
 
+def _identity_lost(raw: Optional[str]) -> Optional[dict]:
+    """The stored note that an account's username no longer leads to it
+    (MonitorService._note_identity_lost), when it is one to act on.
+
+    From the second such answer in a row, as the alert is — one can be a
+    flake — or at once when the Instagram ID itself no longer resolves."""
+    if not raw:
+        return None
+    try:
+        note = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(note, dict):
+        return None
+    try:
+        misses = int(note.get("misses") or 0)
+    except (TypeError, ValueError):
+        misses = 0
+    if misses < 2 and note.get("reason") != "id_gone":
+        return None
+    return note
+
+
+def _state_label(account, lost: Optional[dict]) -> str:
+    """The card's State value. "🟢 active" is kept for an account that is
+    monitored AND answering: until 2026-11-11 it was shown for any account
+    that was not paused, so one that had failed nine checks in a row read as
+    being followed normally."""
+    if not account.active:
+        return "⏸ paused"
+    fails = account.consecutive_failures or 0
+    if lost is not None:
+        if lost.get("reason") == "id_gone":
+            return "🔴 active — the Instagram ID no longer resolves"
+        if lost.get("reason") == "foreign":
+            return "🔴 active — this username is another account's now"
+        return "🔴 active — username gone, current one not found"
+    if fails:
+        return (
+            f"⚠️ active — not answering ({fails} check"
+            f"{'s' if fails != 1 else ''} failed in a row)"
+        )
+    return "🟢 active"
+
+
+def _identity_lost_lines(account, lost: Optional[dict]) -> list[str]:
+    """What is known about an account whose username no longer leads to it,
+    and what the owner can do — for the card. Nothing is guessed: a rename
+    that no id route confirmed is said to be unconfirmed."""
+    if lost is None:
+        return []
+    name = esc(account.username)
+    raw_since = lost.get("since")
+    since = _parse_iso(raw_since if isinstance(raw_since, str) else None)
+    when = f"Since {fmt_timestamp(since)}: " if since else ""
+    reason = lost.get("reason")
+    stored_id = esc(account.instagram_id or "?")
+    lines: list[str] = []
+    if reason == "id_gone":
+        lines.append(
+            f"<i>{when}Instagram answers 404 for the ID itself, so the "
+            "account looks deactivated or deleted, not renamed — a rename "
+            "keeps the ID.</i>"
+        )
+        return lines
+    if reason == "foreign":
+        lines.append(
+            f"<i>{when}@{name} answers as Instagram ID "
+            f"<code>{esc(str(lost.get('foreign_id') or '?'))}</code>, a "
+            f"different account from the one monitored here (ID "
+            f"<code>{stored_id}</code>). Nothing from it is recorded.</i>"
+        )
+    else:
+        lines.append(f"<i>{when}Instagram has no profile under @{name}.</i>")
+    if reason == "no_id":
+        lines.append(
+            "<i>No Instagram ID is stored for this account, so it cannot be "
+            "followed to a new name.</i>"
+        )
+    else:
+        said = describe_routes(lost.get("routes"))
+        lines.append(
+            "<i>Its current username could not be read from the ID: Instagram "
+            "refused the lookup" + (f" ({esc(said)})" if said else "")
+            + ". Renamed, deactivated or deleted cannot be told apart until "
+            "it answers; it is asked again on every check.</i>"
+        )
+    if lost.get("twin"):
+        lines.append(
+            f"<i>The same Instagram ID is monitored as @{esc(str(lost['twin']))} "
+            "— that entry is this account under its current name.</i>"
+        )
+    elif reason != "no_id":
+        lines.append(
+            "<i>Know the new username? Send <code>/add newname</code> — it is "
+            "matched to this entry by its Instagram ID, so the history stays "
+            "and nothing is duplicated.</i>"
+        )
+    return lines
+
+
 async def _render_account_card(
     username: str,
     service: Optional[MonitorService] = None,
@@ -727,8 +830,12 @@ async def _render_account_card(
             session, account.id
         )
         media_only = await crud.is_media_only(session, account.id)
+        # Read only for an account that is failing: nothing else sets it.
+        lost = _identity_lost(
+            await crud.get_setting(session, MonitorService._identity_key(account.id))
+            if (account.consecutive_failures or 0) > 0 else None
+        )
 
-    marker = "🟢 active" if account.active else "⏸ paused"
     last = fmt_timestamp(account.last_checked_at) if account.last_checked_at else "never"
     status = f"HTTP {account.last_status_code}" if account.last_status_code else "—"
     fails = account.consecutive_failures or 0
@@ -736,13 +843,14 @@ async def _render_account_card(
     lines = [
         f"<b>@{esc(account.username)}</b>",
         f"Instagram ID: <code>{esc(account.instagram_id or 'unknown')}</code>",
-        f"State: {marker}",
+        f"State: {_state_label(account, lost)}",
     ]
     if media_only:
         lines.append("Alerts: 🎞 media only (stories, posts &amp; avatar)")
     lines.append(f"Last check: <code>{last}</code> · {status}")
     if fails:
         lines.append(f"Consecutive failures: <b>{fails}</b>")
+    lines.extend(_identity_lost_lines(account, lost))
 
     if snapshot:
         lines.append("")
@@ -860,7 +968,10 @@ def instagram_route() -> str:
     if not settings.ig_proxy_url:
         return "DIRECT — this host's own IP (datacenter IPs are 401-blocked)"
     host = urlparse(settings.ig_proxy_url).hostname or settings.ig_proxy_url
-    route = f"Cloudflare Worker ({host})"
+    # Whether this bot sends the Worker its key (IG_PROXY_KEY) — never the
+    # key itself.
+    keyed = ", keyed" if settings.ig_proxy_key else ", no key"
+    route = f"Cloudflare Worker ({host}{keyed})"
     if settings.proxy:
         # PROXY_URL wraps the whole session, so it applies to the hop that
         # reaches the worker — not to the worker's own egress to Instagram.
@@ -969,6 +1080,7 @@ async def _render_status_message(context: ContextTypes.DEFAULT_TYPE) -> str:
         last_sweep_raw = await crud.get_setting(session, SETTING_LAST_SWEEP_AT)
         digest_raw = await crud.get_setting(session, SETTING_DIGEST_MODE)
         dark_flags = await crud.get_settings_by_prefix(session, "dark_state:")
+        lost_notes = await crud.get_settings_by_prefix(session, "identity_lost:")
 
     scheduler_state = context.application.bot_data.get("scheduler_state", "unknown")
     next_run = context.application.bot_data.get("next_run")
@@ -993,8 +1105,23 @@ async def _render_status_message(context: ContextTypes.DEFAULT_TYPE) -> str:
     attention_line = ""
     if failing:
         shown = failing[:5]
+
+        def why(account) -> str:
+            # A username that no longer leads to its account is a different
+            # problem from a block, and the one the owner can act on.
+            lost = _identity_lost(
+                lost_notes.get(MonitorService._identity_key(account.id))
+            )
+            if lost is None:
+                return ""
+            if lost.get("reason") == "id_gone":
+                return ", ID gone"
+            if lost.get("reason") == "foreign":
+                return ", username taken over"
+            return ", username gone"
+
         names = ", ".join(
-            f"@{esc(a.username)} ({a.consecutive_failures}×)" for a in shown
+            f"@{esc(a.username)} ({a.consecutive_failures}×{why(a)})" for a in shown
         )
         extra = f" +{len(failing) - 5} more" if len(failing) > 5 else ""
         attention_line = (
@@ -1262,13 +1389,39 @@ async def _do_add(
         # compare it against, so "No changes detected" would say nothing. Show
         # what it read instead: the account card, in place of the note above.
         result = await service.check_username(account.username, notify_unchanged=False)
-        if result.get("ok"):
+        # The username may have turned out to be an account already monitored
+        # under an older name: its first reading carried that entry's
+        # Instagram ID, so the entry took the new name and nothing was added.
+        relinked_from = result.get("relinked_from")
+        if relinked_from and not result.get("ok") and chat_id is not None:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=(
+                    f"🔁 <b>@{esc(account.username)}</b> is the account "
+                    f"already monitored as <b>@{esc(relinked_from)}</b> (same "
+                    "Instagram ID) — that entry now carries the new username "
+                    "and keeps its history. Its check under the new name "
+                    f"failed just now: <code>{esc(str(result.get('error')))}"
+                    "</code>"
+                ),
+                parse_mode=ParseMode.HTML,
+            )
+        elif result.get("ok"):
             username = result.get("username", account.username)
             card = await _render_account_card(
                 username, service, story_state=STORY_CHECKING
             )
             if card is not None and status_msg is not None:
-                text = f"✅ <b>Now monitoring</b>\n\n{card}"
+                header = "✅ <b>Now monitoring</b>"
+                if relinked_from:
+                    header = (
+                        f"🔁 <b>@{esc(username)}</b> is the account already "
+                        f"monitored as <b>@{esc(relinked_from)}</b> — same "
+                        "Instagram ID. That entry now carries the new "
+                        "username and keeps its history; nothing was added "
+                        "twice."
+                    )
+                text = f"{header}\n\n{card}"
                 keyboard = await _actions_keyboard(username, context)
                 await status_msg.edit_text(
                     text,
@@ -1648,25 +1801,50 @@ async def _show_highlights(
             reply_markup=await _actions_keyboard(username),
         )
         return
-    untracked = result.get("untracked", set())
-    monitored = result.get("monitored", False)
+    await _safe_edit_text(
+        query,
+        _highlights_text(username, result),
+        reply_markup=_highlights_keyboard(username, result),
+    )
+
+
+def _highlights_text(username: str, listing: dict) -> str:
+    """The highlight list as the chat shows it, from a `list_highlights`
+    result that has items."""
+    items = listing.get("items", [])
+    untracked = listing.get("untracked", set())
     lines = [f"<b>✨ Highlights for @{esc(username)}</b> ({len(items)})", ""]
     for i, (hid, title) in enumerate(items, start=1):
         mark = " 🔕" if hid in untracked else ""
         lines.append(f"{i}. {esc(title) or '(untitled)'}{mark}")
     lines.append("")
     lines.append("Tap a highlight below to download and send it.")
-    if monitored:
+    if listing.get("monitored", False):
         lines.append(
             "🔕 Mute skips a highlight in the sweep auto-download; "
             "manual downloads still work."
         )
-    await _safe_edit_text(
-        query,
-        "\n".join(lines),
-        reply_markup=keyboards.highlights_view(
-            username, items, untracked=untracked, monitored=monitored
-        ),
+    return "\n".join(lines)
+
+
+def _highlights_keyboard(username: str, listing: dict) -> InlineKeyboardMarkup:
+    return keyboards.highlights_view(
+        username,
+        listing.get("items", []),
+        untracked=listing.get("untracked", set()),
+        monitored=listing.get("monitored", False),
+    )
+
+
+def _copy_note_line(note: Optional[str]) -> str:
+    """The line that says which copy of a highlight was just sent, when it is
+    not this minute's ("" otherwise). storynavigation fetches a highlight
+    once and serves that copy for about a day."""
+    if not note:
+        return ""
+    return (
+        f"\n<i>Source: {esc(note)}. It re-reads a highlight about once a day, "
+        "so anything added since is not in it.</i>"
     )
 
 
@@ -1676,7 +1854,15 @@ async def _download_highlight(
     username: str,
     index_raw: str,
 ) -> None:
-    """Download one highlight (by its list index) and send its items."""
+    """Download one highlight (by its list index) and send its items.
+
+    The outcome is written under the highlight list, not sent as a second
+    answer to the button: a callback query takes ONE answer, and the
+    "Downloading…" below is it. The result used to go out as another — the
+    error alert included — and Telegram dropped it ("already answered",
+    which _safe_answer ignores), so a download that failed showed nothing
+    at all: the button was tapped and no media, and no reason, ever came.
+    """
     query = update.callback_query
     if not index_raw.lstrip("-").isdecimal():
         await _safe_answer(query, "Invalid highlight.")
@@ -1684,20 +1870,33 @@ async def _download_highlight(
     await _safe_answer(query, "Downloading…")
     service: MonitorService = context.application.bot_data["monitor"]
     result = await service.download_highlight(username, int(index_raw))
-    title = result.get("title") or "(untitled)"
-    if not result.get("ok"):
-        await _safe_answer(
-            query,
-            str(result.get("error") or "Download failed."),
-            show_alert=True,
-        )
-        return
+    title = esc(result.get("title") or "(untitled)")
     count = result.get("count", 0)
-    if count == 0:
-        await _safe_answer(query, f"No items in “{title}”.", show_alert=True)
+    if not result.get("ok"):
+        outcome = (
+            f"⚠️ <b>{title}</b> was not downloaded: "
+            f"<code>{esc(str(result.get('error') or 'Download failed.'))}</code>"
+        )
+    elif count == 0:
+        listed = result.get("items", 0)
+        outcome = (
+            f"⚠️ <b>{title}</b>: {listed} item(s) listed, but none could be "
+            "downloaded — try again shortly."
+        )
     else:
         noun = "item" if count == 1 else "items"
-        await _safe_answer(query, f"Sent {count} {noun} from “{title}”.")
+        outcome = f"✨ Sent {count} {noun} from <b>{title}</b>."
+        outcome += _copy_note_line(result.get("note"))
+    listing = result.get("listing") or {}
+    if listing.get("items"):
+        # Under the list, so the next highlight is one tap away either way.
+        text = f"{_highlights_text(username, listing)}\n\n{outcome}"
+        keyboard = _highlights_keyboard(username, listing)
+    else:
+        text, keyboard = outcome, await _actions_keyboard(username)
+    await _conclude_download(
+        update, context, text, reply_markup=keyboard, sent_any=count > 0
+    )
 
 
 async def _toggle_highlight_tracking(
@@ -1793,6 +1992,7 @@ async def _download_all_highlights(
             f"✨ Sent {count} {item_noun} from {reels} {reel_noun} "
             f"for <b>@{esc(username)}</b>."
         )
+        text += _copy_note_line(result.get("note"))
     await _conclude_download(
         update, context, text, reply_markup=keyboard, sent_any=count > 0
     )
@@ -2064,6 +2264,7 @@ async def _run_bundle_download(
                         lines.append(
                             f"✨ Highlights — {r.get('count', 0)} items "
                             f"from {reels} reel{'s' if reels != 1 else ''} ✓"
+                            + _copy_note_line(r.get("note"))
                         )
                     else:
                         lines.append("✨ Highlights — none to download")
@@ -2086,6 +2287,7 @@ async def _run_bundle_download(
                     lines.append(
                         f"✨ Highlights — {r.get('count', 0)} items "
                         f"from {r.get('reels', 0)} reel{'s' if r.get('reels', 0) != 1 else ''} ✓"
+                        + _copy_note_line(r.get("note"))
                     )
                     if r.get("count", 0):
                         delivered_any = True
@@ -2838,14 +3040,27 @@ async def cmd_probe(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         stored_id = monitored.instagram_id if monitored else None
     probe = None
     if stored_id:
-        probe = await service.instagram.probe_by_id(str(stored_id))
-        if probe.answered:
+        # Both id routes: the reel query, and users/<id>/info when that gives
+        # no answer. Either one finding a username is what finds a rename.
+        probe = await service.instagram.probe_by_id(str(stored_id), user_info=True)
+        said = describe_routes(probe.routes)
+        if probe.answered and probe.reel_data is not None:
             reel = probe.reel_data or {}
             line = (
                 f"✅ <b>ID route</b> (graphql by id <code>{esc(str(stored_id))}</code>)"
                 f" — resolves to <b>@{esc(probe.username or '?')}</b>, "
                 f"story: {'yes' if reel.get('has_public_story') else 'no'}, "
                 f"highlights: {len(reel.get('highlights') or {})}"
+            )
+            if probe.username and probe.username != username.lower():
+                line += " — <b>renamed</b>; the next check follows the new name"
+            lines.append(line)
+        elif probe.answered:
+            line = (
+                f"✅ <b>ID route</b> (user info by id <code>{esc(str(stored_id))}"
+                f"</code>) — resolves to <b>@{esc(probe.username or '?')}</b>; "
+                "story status and highlights not read"
+                + (f" (<code>{esc(said)}</code>)" if said else "")
             )
             if probe.username and probe.username != username.lower():
                 line += " — <b>renamed</b>; the next check follows the new name"
@@ -2857,7 +3072,9 @@ async def cmd_probe(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             )
         else:
             lines.append(
-                f"❌ <b>ID route</b> — <code>HTTP {probe.status or 'no answer'}</code>"
+                "❌ <b>ID route</b> — <code>"
+                + esc(said or f"HTTP {probe.status or 'no answer'}")
+                + "</code>"
             )
     else:
         lines.append(

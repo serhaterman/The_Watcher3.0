@@ -98,7 +98,9 @@ User (Telegram)
     the sweep pauses outright, as 401/403 blocks pile up)
 3.  Per account:
     a.  InstagramClient.probe_by_id(stored id)  →  current username, avatar,
-        story/live status, highlight catalog (graphql reel query, BY ID).
+        story/live status, highlight catalog (graphql reel query, BY ID),
+        and — when that query gives no answer — the username and avatar
+        from the second id route, users/<id>/info.
         A changed username is persisted + announced here (_apply_rename);
         a 404 by id means the account is gone, not renamed
     b.  InstagramClient.fetch_profile(username)  →  200 JSON from Instagram.
@@ -106,9 +108,16 @@ User (Telegram)
         SWEEP_BREAKER_THRESHOLD lookups in a row with none answering; the
         page doors still run — this host's own request, then the home
         fetcher (HOME_FETCH_TOKEN: a phone/PC on a trusted connection that
-        polls /home-fetch/jobs for work)
+        polls /home-fetch/jobs for work).
+        The reading's own Instagram ID is compared with the stored one: a
+        username that answers as ANOTHER id is not this account (the handle
+        has a new owner) and nothing from it is stored
     c.  If (b) is blocked but (a) answered: an id-only PARTIAL reading —
-        username + picture live, everything else carried forward, labelled
+        username + picture live, everything else carried forward, labelled.
+        If (b) says the username is gone and (a) could not resolve the id:
+        the account is recorded as "username gone, current one not found"
+        (identity_lost:<id>), alerted on the second miss, shown that way on
+        its card — never as "🟢 active" — and asked again every sweep
     d.  MediaHasher.hash_url()  →  download + perceptual hash
     e.  detect_changes(previous_snapshot, new_snapshot)
     f.  If changed: INSERT AccountSnapshot, log NotificationLog
@@ -164,7 +173,7 @@ the_watcher_V3.0/
 │   │   ├── service.py       # MonitorService — orchestrate fetch/diff/persist/notify
 │   │   ├── change_detector.py # ChangeSet diffing logic
 │   │   ├── stories.py       # StoriesClient — stories & highlights
-│   │   └── storynavigation.py # Highlight media, fresh copies only
+│   │   └── storynavigation.py # Highlight media, each copy with its age
 │   ├── workers/
 │   │   └── scheduler.py     # WatcherScheduler (APScheduler wrapper)
 │   └── utils/
@@ -293,7 +302,13 @@ x-ig-app-id: 936619743392459
   id route, which ran first: the id still answering under the same name
   is a glitch (quiet); the id gone means deactivated/deleted (announced at
   once); the id route blocked means a rename can't be confirmed (announced
-  on the second consecutive miss and every 5th after)
+  on the second consecutive miss and every 5th after — counted in "not
+  found" answers, `not_found_run:<id>`, not in failed checks: an account
+  that was blocked twice before it first read "not found" is announced on
+  its second miss, as "2 checks in a row"). The alert names what each id
+  route answered ("reel query: HTTP 401; user info: HTTP 403") and how to
+  relink the entry (`/add newname`), or the entry that already holds the
+  same Instagram ID when there is one
 
 **Proxy path:** When `IG_PROXY_URL` is set, requests are routed through the
 Cloudflare Worker instead of hitting Instagram directly.
@@ -343,6 +358,30 @@ before `crud.OG_ERA_CUTOFF`, deleting what the withdrawn `og:` parser wrote —
 the account card reads the newest snapshot and would otherwise keep stating a
 wrong number as current. The cutoff sits in the gap between the two parsers, so
 it never touches the payload-sourced rows the current fallback writes.
+
+**One page with no payload is an answer: Instagram's "isn't available" page
+(2026-11-10).** For a username with no profile — renamed away from,
+deactivated, deleted — Instagram serves a logged-out visitor its "Profile
+isn't available" page with **HTTP 200**, not a 404. The bot read it as "no
+profile payload — login wall or markup change": when @8dvuu vanished that day
+it failed its check and its retry as a block, with no word about why, and
+each try counted against the page door (three such strikes skip the door for
+30 minutes and move the page tunnel off a working exit). The page says what
+it is in the route it was served for — `PolarisErrorRoot`, pageID
+`httpErrorPage`, where a profile is `profilePage` and the login page
+`CAAIGLoginHomepage` — and `public_page.is_unavailable_page` reads that. A
+profile Instagram shows only to logged-in visitors (an age-restricted brand
+account) is still `profilePage` with `"xig_user_by_username":null`, and stays
+a refusal. `InstagramClient._unavailable_page` hands the page on as a 404 —
+no strike, and the check reports "not found" the way a page 404 always did —
+through this host's door and the home fetcher's (whose worker sends the route
+block along: it sits ~230 KB into the page, past the 64 KB it uploads of a
+page without a payload). One guard, because the username API began answering
+404 for every username on 2026-11-04 and six live accounts were reported
+missing: more than three different usernames in a row with no profile read
+between them is Instagram answering that way for everyone, and from then on
+the page is booked as a refusal for every username until a page carries a
+profile again.
 
 Parsing is bounded — a 4 MB scan window, a 200 KB object ceiling, brace-matched
 in one pass, and run off the event loop. An earlier version used a lazy `(.*?)`
@@ -477,6 +516,47 @@ sweep itself is paced by `_SweepThrottle`:
   first pass does not settle for an id-only reading — that would count as an
   answer and the retry round would never come back for the full page. Only a
   page still late in the retry round falls back to the id route.
+- **Identity is the Instagram ID (2026-11-11).** The username is what an
+  account is called today; the numeric id is what it is. Four rules follow,
+  each from something that went wrong or was about to:
+  - *A reading under the stored username that carries another id is not this
+    account* (`_foreign_owner`). A target that renames frees its old handle,
+    and whoever takes it would have been read as the target: a stranger's
+    counts written into the history as "changes", a stranger's stories
+    delivered (the story phase works by username). The reading is not stored,
+    the check fails as "this username now belongs to a different Instagram
+    account" (alerted on the second such answer), the id routes are asked
+    where the account went, and a sweep skips that account's story phase.
+  - *A username that is gone, with an id nobody will resolve, is said to be
+    exactly that.* `_handle_failure` keeps `identity_lost:<id>` (since when,
+    why, what each id route answered); the card's State reads "🔴 active —
+    username gone, current one not found" from the second miss, with the
+    reason and what to do, the account list marks a failing account ⚠️, and
+    `/status` tells it from a block ("@x (9×, username gone)").
+    "🟢 active" is for an account that is monitored AND answering: it used to
+    mean only "not paused", so nine failed checks read as being followed
+    normally. A 401/403 is still never read as deleted or renamed — it sets
+    no such note, sends no such alert, and the card says "not answering".
+  - *A new username added by hand is matched to the entry that holds its id*
+    (`_relink_to_known_entry`). Every profile read BY NAME carries the id, so
+    `/add newname` works even while no id route answers: the entry that has
+    the id takes the new username and keeps its row, id, snapshots, topic and
+    settings; the entry just added (nothing on record yet) is removed;
+    `/addmedia`'s setting carries over; one rename message says it was
+    confirmed by the id on the new profile. Before, this made a second entry
+    with the same id while the first failed forever. An entry with history of
+    its own is never merged, and an id is never written to a second entry
+    (`_id_held_elsewhere`). The relink runs under the older entry's own check
+    lock, and `_run_check` reads the current username under that lock
+    (`_current_usernames`), so a check queued under the old name — a sweep's
+    list, a retry round — asks for the new one. Only a real id decides any of
+    this (`_real_id`: a positive number; an empty field or a placeholder 0
+    says nothing about whose profile a reading is).
+  - *A rename that cannot be applied is said once.* When the new username is
+    already another entry with an id or history of its own, this entry keeps
+    its old name and says so — once (`rename_collision:<id>`); it used to
+    announce the same rename on every check. When that other entry is an
+    empty copy added before the rename was known, it is folded in instead.
 
 ### 6.3 WatcherScheduler (`app/workers/scheduler.py`)
 
@@ -565,29 +645,71 @@ Instagram's own gate, so it keeps working when the API path is 401-blocked.
 During an outage the story media still arrives; only the live *status* goes
 unknown, and the bot says so rather than guessing.
 
-**Highlight media: storynavigation.com, fresh copies only (2026-11-05).**
-saveinsta has answered "Video is private." for every highlight since
-2026-10-23, so `fetch_highlight_items` asks `app/monitor/storynavigation.py`
-first and saveinsta only when that gives nothing. storynavigation's page posts
-`{highlightId}` to `/get-highlight-stories` with the Laravel CSRF token from its
-home page (no captcha, no login of ours) and gets the reel's items as Instagram
-CDN links. Measured the same day: the first request for a reel fetches it from
-Instagram (3.5–13 s; about half of those fetches fail with an empty body), and
-whatever came back — items, or `[]` — is then served from storage for a day or
-more (0.2–0.33 s, identical signed links). Under the no-stale-data rule an
-answer counts only when it took seconds (≥ 2.5 s: this request fetched it), or
-when it is the copy this client fetched live within the last 15 minutes. A
-quick answer is refused as "only had a stored copy", an empty one as "sent
-nothing for this highlight" — never as an empty highlight — and the download
-error names every source's reason. Its own highlight list and profile data are
-never used: the list said `[]` for an account with three reels, and profiles
-are cached (natgeo's follower count did not move in 10 minutes).
+**Highlight media: storynavigation.com, each copy with its age (2026-11-05,
+reworked 2026-11-10).** saveinsta has answered "Video is private." for every
+highlight since 2026-10-23, so `fetch_highlight_items` asks
+`app/monitor/storynavigation.py` first and saveinsta only when that gives
+nothing. storynavigation's page posts `{highlightId}` to
+`/get-highlight-stories` with the Laravel CSRF token from its home page (no
+captcha, no login of ours) and gets the reel's items as Instagram CDN links.
+The first request for a reel makes it fetch the reel from Instagram (1.2–6.3 s
+on six reels on 2026-11-10; 3.5–13 s five days before; some fetches fail with
+an empty body), and whatever came back — items, or `[]` — is then served from
+storage for a day or more (0.2–0.8 s, identical signed links). Nothing in an
+answer, or its headers, says how old it is.
 
-When highlight media came back, every reel already in a catalog was owed one
-quiet first listing (`highlight_quiet_reels:<id>`): its items are recorded as
-seen, not delivered, because two weeks of reels had no media and the ids
-recorded before came from saveinsta's links. A reel that joins the catalog
-later is always delivered, however many of its listings fail first.
+The first version took an answer only when it had taken ≥ 2.5 s ("this
+request fetched it") or was this client's own copy of the last 15 minutes.
+From 2026-11-07 to 11-10 that served 3 of about 24 sweep listings and neither
+of two downloads asked for by hand. A sweep's own request is what makes
+storynavigation fetch, so the copy it then stores is all anyone is offered for
+the next day; a fetch can finish in half of 2.5 s, and was then refused as "a
+stored copy, of unknown age"; and one reel's live fetch dropped the record of
+every other reel's.
+
+Now every answer that carries media is served, and what is worked out is the
+age of its copy (`storynavigation.Copy`):
+
+- **exact** when this client saw the fetch: the request took ≥ 2.5 s, or —
+  for a time between a stored answer's (< 0.9 s) and that — a second ask came
+  back with the same copy at least 0.7 s quicker;
+- **at most** when the copy replaced one this client was served before (it
+  was fetched since then);
+- **unknown** otherwise: a first look at a reel, answered from storage.
+
+A copy is told by its links' signatures (`oh`; Instagram signs every fetch
+anew) and is never re-dated by timing once seen. The record lives in memory,
+so after a restart every stored copy is of unknown age until storynavigation
+next fetches it. A sweep delivers whatever the chat has not seen from the copy
+it is served, and logs one line per listing (`@user: highlights — 2 of 2
+reel(s) listed, 9 item(s), 0 the chat has not seen (storynavigation's copies,
+up to ~6 h old)`). Media handed to a person says which copy it was — "Source:
+storynavigation's copy from ~6 h ago. It re-reads a highlight about once a
+day, so anything added since is not in it." — unless it was fetched within 15
+minutes: an old copy is never passed off as this minute's. Still refused, each
+with its reason: an empty answer ("sent nothing for this highlight", never an
+empty highlight), a copy with an expired link (`oe`), anything but a 200.
+`HIGHLIGHT_COPY_MAX_AGE` (seconds; default `0` = any copy) also refuses a
+copy older than that or of unknown age — `900` is the first version's rule.
+The download error names every source's reason; a story's error never quotes
+storynavigation, which a story is not asked of. Its own highlight list and
+profile data are never used: the list said `[]` for an account with three
+reels, and profiles are cached (natgeo's follower count did not move in 10
+minutes).
+
+The outcome of a tap on one highlight is written under the highlight list. It
+used to be sent as a second answer to the button, and a callback query takes
+one: Telegram dropped it, so a download that failed showed nothing at all.
+
+A reel can be owed one quiet first listing (`highlight_quiet_reels:<id>`): its
+items are recorded as seen, not delivered. Every reel already in a catalog
+when highlight media came back was (two weeks of reels had no media, and the
+ids recorded before came from saveinsta's links), and so is any reel whose
+listing came back with nothing when its items were to be recorded without
+sending — at an account's baseline, or when it is unmuted. Without that the
+first listing that worked delivered the whole reel as new. A reel that joins
+the catalog later is always delivered, however many of its listings fail
+first.
 
 ### 6.7 Cloudflare Worker Proxy
 
@@ -612,12 +734,64 @@ Set `IG_PROXY_URL` in environment variables to enable. The bot falls back to
 direct Instagram requests if the proxy is unreachable, and serves repeated
 reel queries from a 90-second in-memory cache to keep request volume low.
 
+**The Worker takes a key (2026-11-12).** Its URL is public in this repository
+(and its git history), and until now it proxied Instagram for anyone who
+called it — spending its free quota and sending more traffic under the bot's
+own request fingerprint. With the Worker secret `WATCHER_KEY` set, every
+request must carry the same value in the `X-Watcher-Key` header, or it is
+answered `403 {"error":"bad watcher key"}` before anything reaches Instagram
+(compared in constant time). The bot sends the header from `IG_PROXY_KEY`,
+on Worker requests only (`InstagramClient._worker_get` / `_worker_headers`):
+never to Instagram, never logged. A Worker refusing the key would read as
+Instagram blocking every route, so the bot says so in one WARNING naming both
+settings (`_note_worker_reply`), and `/probe`'s route line says whether the
+Worker is keyed. The Worker source lives outside this repository
+(`ig-proxy-worker/src/index.js`, deployed with `npx wrangler deploy`).
+
+Turning it on, in an order that never locks the bot out (the bot sends no
+header until `IG_PROXY_KEY` is set; the Worker checks nothing until
+`WATCHER_KEY` is set):
+
+1. Deploy the bot. With `IG_PROXY_KEY` unset nothing changes.
+2. Generate a key — `python -c "import secrets; print(secrets.token_urlsafe(32))"`
+   — and set it as `IG_PROXY_KEY` in the Render dashboard. The bot now sends
+   the header, which the Worker still ignores.
+3. In `ig-proxy-worker`: `npx wrangler deploy`, then
+   `npx wrangler secret put WATCHER_KEY` and paste the same key. From that
+   moment the Worker answers only the bot.
+4. Check: the Worker URL with `?username=instagram` and no header answers 403,
+   and the bot's log shows no "refused this bot's key" warning.
+
 Since 2026-11-04 the `?user_id=` route answers 401 for every id. After three
 refusals in a row it is skipped for 10 minutes: the home fetcher is asked
 first when one is connected, and a sweep without one does not ask the Worker
 at all (`probe_by_id(knock_refusing=False)` — the last refusal stands as the
 answer), so each window costs a sweep one knock instead of ~9 s on every
 failing account. A manual check always knocks.
+
+**`?hd_user_id=` is the second id route, asked on its own (2026-11-11).** It
+was only ever asked to fill in a reel answer that had already arrived, so
+when the reel query was walled it was unreachable exactly when it was the one
+route left that could turn an id into a username — and a renamed target
+(@8dvuu) sat at nine failed checks with its id on file. Now
+`probe_by_id(user_info=True)` goes on to `users/<id>/info` whenever the reel
+query gives no answer: a sweep in the same call, a manual check only after
+its username side has failed (`reel=False` — the reel query was refused a
+moment earlier and is not asked twice). Its answer is used only when it names
+the id that was asked (`pk`) and a valid handle; its 404 is never read as
+"id gone" (a route that refuses anonymous callers cannot say so — only the
+reel query's own 404 can). It has its own three-refusal, 10-minute breaker
+(`_note_user_info`). Measured the same day, for the target's id and for
+@instagram's own: the reel query 401 `require_login` + `igweb_rollout`
+directly, 401 through the Worker; `users/<id>/info` 403 directly, 401 through
+the Worker (9.4 s); `www…/users/<id>/info` a redirect to the login page. So
+**no anonymous route resolves an id today** — the second route makes the
+recovery automatic the moment either reopens. With `IG_SESSION_COOKIE` set it
+is asked of Instagram directly, with the cookie, and never through the Worker
+(the route the HD-avatar lookup uses with a session, so expected to answer;
+not measured — no session was used). Until then the way back to a renamed
+account is its new username, matched by id — see §6.2, "Identity is the
+Instagram ID".
 
 **Cloudflare edge IPs are not immune — they are just better odds.** Worth
 stating plainly, because the opposite assumption shaped earlier versions of
@@ -932,7 +1106,7 @@ keeps the real Chrome fingerprint. The Worker remains the free default.
 | Command | Description |
 |---|---|
 | `/start` or `/menu` | Open the main panel |
-| `/add @username` | Start monitoring an account (runs first check immediately) |
+| `/add @username` | Start monitoring an account (runs first check immediately). If its profile carries the Instagram ID of an entry already monitored under an older name, that entry takes the new username and keeps its history — nothing is added twice |
 | `/addmedia @username` | Same, alerting only on stories, posts and the avatar (media-only); switches an account already monitored |
 | `/remove @username` | Stop monitoring, deletes all snapshots |
 | `/list` | Paginated list of monitored accounts |
@@ -947,7 +1121,7 @@ keeps the real Chrome fingerprint. The Worker remains the free default.
 | `/rhythm @username` | Hour-of-day and day-of-week activity histogram |
 | `/darkradar` | Targets ranked by how long they've been silent |
 | `/story @username` / `/highlights @username` | On-demand media for **any** public account, monitored or not |
-| `/probe @username` | Test every profile source and report which answer — API, public page (HTTP status + byte count), media downloader |
+| `/probe @username` | Test every profile source and report which answer — API, both ID routes (the reel query and `users/<id>/info`, each with its own status), public page (HTTP status + byte count), media downloader |
 | `/digest [off\|daily\|weekly]` | Show, preview, or set the roll-up mode |
 | `/synctopics` | Create one forum topic per account (needs `TELEGRAM_FORUM_TOPICS=true`) |
 | `/kill` (alias `/stop`) | Abort an in-progress on-demand download; already-sent media stays |
@@ -1056,6 +1230,7 @@ All settings are read from environment variables (or a `.env` file locally).
 |---|---|---|
 | `IG_SESSION_COOKIE` | — | Full cookie string from a logged-in browser session (enables HD profile pictures). Optional — login-free is the default and recommended mode |
 | `IG_PROXY_URL` | — | Cloudflare Worker proxy URL for datacenter IP bypass |
+| `IG_PROXY_KEY` | — | The Worker's access key, sent as `X-Watcher-Key` on Worker requests only (never to Instagram). Must equal the Worker's `WATCHER_KEY` secret; see §6.7 |
 | `IG_SWEEP_AUTH_ATTEMPTS` | `1` | Worker re-asks per blocked check during a sweep (each call is already 6 upstream attempts) |
 | `IG_MANUAL_AUTH_ATTEMPTS` | `3` | Worker re-asks for an on-demand check — a repeat call may land on a different colo |
 
@@ -1089,7 +1264,8 @@ All settings are read from environment variables (or a `.env` file locally).
 | Env Var | Default | Description |
 |---|---|---|
 | `STORY_STATUS_HEARTBEAT` | `true` | Posts a story/live status line on every check, so every public account's state is always stated (`⭕ NO STORY` included). Never sent on top of the media that already announced the same story. `false` = announced only when it changes |
-| `HIGHLIGHT_SCAN_INTERVAL` | `21600` | Seconds between full re-lists of every highlight's media. New reels are always listed immediately. `0` = every sweep (~12× traffic) |
+| `HIGHLIGHT_SCAN_INTERVAL` | `21600` | Seconds between full re-lists of every highlight's media. New reels are always listed immediately. `0` = every sweep (~12× traffic). A scan up to a tenth of the interval short (15 minutes at most) counts as due: it is asked once per sweep, and with both at 6 h a few seconds of jitter used to push it to the next sweep |
+| `HIGHLIGHT_COPY_MAX_AGE` | `0` | The oldest copy of a highlight storynavigation may serve, in seconds. `0` takes any copy and says how old it is wherever its media is handed to a person. A number refuses older copies and ones of unknown age (`900` = the 2026-11-05 rule, under which a highlight could be downloaded only in the minutes after storynavigation's own daily fetch) |
 | `AUTO_GRAB_ON_PUBLIC` | `true` | Deliver the backlog (only items not already delivered/baselined — repeated flips never re-send) when a target flips private → public |
 | `DARK_RADAR_DAYS` | `3` | Flag a target after this many days with no story/post/reel (`0` disables) |
 | `FOLLOWER_ANOMALY_ABS_MIN` | `500` | Follower-jump alert fires only when the change is large in **both** absolute and relative terms |
